@@ -1,266 +1,136 @@
-"""
-AgroVision ML Model - Real Image-Based Disease Prediction
-
-Analyzes actual image content (color channels, texture, brown/yellow ratios)
-to make deterministic, image-aware predictions from 38 plant disease classes.
-
-Same image always produces the same result. Predictions are based on real
-image features like green ratio, brown spots, yellowing, etc.
-
-To upgrade to a full CNN model:
-1. pip install tensorflow
-2. Load a trained .h5 model
-3. Replace the predict() function with model inference
-"""
-
-import hashlib
 import io
-import numpy as np
-from PIL import Image, ImageFilter, ImageStat
-from disease_info import DISEASE_DATABASE, DISEASE_CLASSES
+from PIL import Image
+from disease_info import DISEASE_DATABASE
+import google.generativeai as genai
 
+# Configure Gemini with your API key
+GEMINI_API_KEY = ""  # Replace with your actual key
+genai.configure(api_key=GEMINI_API_KEY)
 
-def _extract_features(image: Image.Image) -> dict:
-    """Extract meaningful color and texture features from the crop image."""
-    # Resize for consistent analysis
-    img = image.resize((224, 224)).convert('RGB')
-    pixels = np.array(img, dtype=np.float32)
+# Use Gemini 1.5 Flash (fast, free, good for vision)
+model = genai.GenerativeModel('gemini-1.5-flash')
 
-    # Channel means and stds
-    r_mean, g_mean, b_mean = pixels[:,:,0].mean(), pixels[:,:,1].mean(), pixels[:,:,2].mean()
-    r_std, g_std, b_std = pixels[:,:,0].std(), pixels[:,:,1].std(), pixels[:,:,2].std()
-
-    total = r_mean + g_mean + b_mean + 1e-6
-
-    # Color ratios (key indicators of plant health)
-    green_ratio = g_mean / total       # High = healthy green foliage
-    red_ratio = r_mean / total         # High = reddish/brown spots
-    blue_ratio = b_mean / total        # Background indicator
-
-    # Brown detection: pixels where R > G and R > B (brown/rust spots)
-    brown_mask = (pixels[:,:,0] > pixels[:,:,1] + 15) & (pixels[:,:,0] > pixels[:,:,2] + 15)
-    brown_ratio = brown_mask.mean()
-
-    # Yellow detection: pixels where R and G are high, B is low
-    yellow_mask = (pixels[:,:,0] > 150) & (pixels[:,:,1] > 130) & (pixels[:,:,2] < 100)
-    yellow_ratio = yellow_mask.mean()
-
-    # Dark spot detection (potential disease lesions)
-    gray = np.mean(pixels, axis=2)
-    dark_mask = gray < 60
-    dark_ratio = dark_mask.mean()
-
-    # Very green detection (healthy tissue)
-    very_green_mask = (pixels[:,:,1] > pixels[:,:,0] + 20) & (pixels[:,:,1] > pixels[:,:,2] + 20)
-    very_green_ratio = very_green_mask.mean()
-
-    # Texture analysis via edge detection
-    gray_img = img.convert('L')
-    edges = gray_img.filter(ImageFilter.FIND_EDGES)
-    edge_intensity = np.array(edges, dtype=np.float32).mean()
-
-    # Color variance (uniform vs spotted)
-    color_variance = r_std + g_std + b_std
-
-    # Overall brightness
-    brightness = gray.mean()
-
-    return {
-        'green_ratio': green_ratio,
-        'red_ratio': red_ratio,
-        'blue_ratio': blue_ratio,
-        'brown_ratio': brown_ratio,
-        'yellow_ratio': yellow_ratio,
-        'dark_ratio': dark_ratio,
-        'very_green_ratio': very_green_ratio,
-        'edge_intensity': edge_intensity / 255.0,
-        'color_variance': color_variance,
-        'brightness': brightness / 255.0,
-        'r_mean': r_mean, 'g_mean': g_mean, 'b_mean': b_mean,
-    }
-
-
-def _compute_disease_scores(features: dict) -> dict:
-    """
-    Score each disease class based on image features.
-    Higher score = more likely match based on visual characteristics.
-    """
-    scores = {}
-
-    green_r = features['green_ratio']
-    brown_r = features['brown_ratio']
-    yellow_r = features['yellow_ratio']
-    dark_r = features['dark_ratio']
-    very_green_r = features['very_green_ratio']
-    edge_i = features['edge_intensity']
-    brightness = features['brightness']
-    red_r = features['red_ratio']
-
-    for cls in DISEASE_CLASSES:
-        score = 0.0
-        name_lower = cls.lower()
-        info = DISEASE_DATABASE[cls]
-
-        # --- HEALTHY classes: high green, low brown/yellow/dark ---
-        if 'healthy' in name_lower:
-            score += very_green_r * 5.0          # Strong green = healthy
-            score += green_r * 3.0
-            score -= brown_r * 6.0               # Brown = NOT healthy
-            score -= yellow_r * 4.0              # Yellow = NOT healthy
-            score -= dark_r * 3.0                # Dark spots = NOT healthy
-            score -= edge_i * 1.5                # Less texture = healthier
-            score += 0.3 if brightness > 0.3 else 0.0
-
-        # --- RUST diseases: brown/orange pustules ---
-        elif 'rust' in name_lower:
-            score += brown_r * 6.0
-            score += red_r * 3.0
-            score += yellow_r * 2.0
-            score -= very_green_r * 3.0
-            score += edge_i * 2.0                # Pustules = high texture
-
-        # --- BLIGHT diseases: large dark/brown lesions ---
-        elif 'blight' in name_lower:
-            score += dark_r * 5.0
-            score += brown_r * 4.0
-            score += edge_i * 2.5
-            score -= very_green_r * 2.0
-            score += (1.0 - brightness) * 2.0    # Darker images
-
-        # --- ROT diseases: dark decaying areas ---
-        elif 'rot' in name_lower:
-            score += dark_r * 6.0
-            score += brown_r * 4.0
-            score += (1.0 - brightness) * 3.0
-            score -= very_green_r * 3.0
-
-        # --- SPOT diseases: scattered spots with texture ---
-        elif 'spot' in name_lower:
-            score += edge_i * 4.0                # Spots = high edge density
-            score += brown_r * 3.0
-            score += dark_r * 2.0
-            score += features['color_variance'] / 100.0
-
-        # --- SCAB diseases: rough textured patches ---
-        elif 'scab' in name_lower:
-            score += edge_i * 4.0
-            score += brown_r * 3.0
-            score += dark_r * 2.0
-            score -= very_green_r * 2.0
-
-        # --- MOLD diseases: fuzzy texture, discoloration ---
-        elif 'mold' in name_lower:
-            score += yellow_r * 3.0
-            score += edge_i * 2.0
-            score += (1.0 - very_green_r) * 2.0
-
-        # --- VIRUS diseases: mosaic/mottled patterns, yellowing ---
-        elif 'virus' in name_lower or 'mosaic' in name_lower or 'curl' in name_lower:
-            score += yellow_r * 5.0
-            score += features['color_variance'] / 80.0  # Mottled = high variance
-            score += edge_i * 2.0
-            score -= very_green_r * 2.0
-
-        # --- BACTERIAL diseases: water-soaked spots ---
-        elif 'bacterial' in name_lower:
-            score += dark_r * 3.0
-            score += brown_r * 3.0
-            score += edge_i * 2.5
-            score += yellow_r * 1.5
-
-        # --- SPIDER MITES: stippling, yellowing ---
-        elif 'spider' in name_lower or 'mite' in name_lower:
-            score += yellow_r * 4.0
-            score += edge_i * 3.0
-            score -= very_green_r * 2.0
-
-        # --- SCORCH: purple/dark blotches ---
-        elif 'scorch' in name_lower:
-            score += dark_r * 4.0
-            score += red_r * 2.0
-            score += brown_r * 2.0
-            score -= very_green_r * 3.0
-
-        # --- ESCA: tiger-stripe patterns ---
-        elif 'esca' in name_lower:
-            score += yellow_r * 3.0
-            score += brown_r * 3.0
-            score += features['color_variance'] / 90.0
-            score += edge_i * 2.0
-
-        # --- Default fallback for other disease classes ---
-        else:
-            score += brown_r * 3.0
-            score += dark_r * 2.0
-            score += edge_i * 1.5
-            score -= very_green_r * 2.0
-
-        # Ensure non-negative
-        scores[cls] = max(score, 0.01)
-
-    return scores
-
-
-def _image_hash(image_bytes: bytes) -> str:
-    """Generate a deterministic hash from image bytes."""
-    return hashlib.md5(image_bytes).hexdigest()
-
-
-def predict(image_bytes: bytes, crop_stage: str = "growing") -> dict:
-    """
-    Predict crop disease based on actual image analysis.
-
-    Extracts color and texture features from the image, then scores each
-    disease class. The top match is returned with confidence derived from
-    the score distribution.
-
-    Args:
-        image_bytes: Raw image data
-        crop_stage: One of 'seed', 'growing', 'harvesting'
-
-    Returns:
-        dict with disease, severity, confidence, suggestions, description
-    """
+def analyze_with_gemini(image_bytes):
+    """Send image to Google Gemini for plant disease analysis"""
+    
     # Load image
-    image = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+    img = Image.open(io.BytesIO(image_bytes))
+    
+    # The prompt for Gemini
+    prompt = """You are a plant disease detection expert. Analyze this plant image and return ONLY a JSON response with these exact fields:
+    {
+        "disease": "name of the disease or 'Healthy' if no disease",
+        "confidence": 0.0 to 1.0,
+        "severity": "Low/Medium/High",
+        "symptoms": ["symptom1", "symptom2"],
+        "treatment": ["treatment1", "treatment2"],
+        "prevention": ["tip1", "tip2"]
+    }
+    Do not include any other text or explanation. Only the JSON."""
+    
+    try:
+        # Send image to Gemini
+        response = model.generate_content([prompt, img])
+        
+        if response.text:
+            # Parse the JSON response
+            import json
+            # Clean the response (remove markdown if present)
+            text = response.text.strip()
+            if text.startswith('`json'):
+                text = text[7:]
+            if text.endswith('`'):
+                text = text[:-3]
+            
+            analysis = json.loads(text)
+            
+            return {
+                "disease": analysis.get('disease', 'Unknown'),
+                "confidence": float(analysis.get('confidence', 0.7)),
+                "severity": analysis.get('severity', 'Medium'),
+                "suggestions": analysis.get('treatment', []) + analysis.get('prevention', []),
+                "symptoms": analysis.get('symptoms', []),
+                "source": "Google Gemini AI"
+            }
+        else:
+            print("Gemini returned empty response")
+            return None
+            
+    except Exception as e:
+        print(f"Gemini Exception: {e}")
+        return None
 
-    # Extract visual features
-    features = _extract_features(image)
-
-    # Score all disease classes
-    scores = _compute_disease_scores(features)
-
-    # Sort by score descending
-    sorted_classes = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-
-    # Top prediction
-    top_class, top_score = sorted_classes[0]
-    second_score = sorted_classes[1][1] if len(sorted_classes) > 1 else 0
-
-    # Calculate confidence from score margin
-    total_score = sum(s for _, s in sorted_classes[:5])
-    if total_score > 0:
-        raw_confidence = top_score / total_score
-    else:
-        raw_confidence = 0.5
-
-    # Scale confidence to realistic range (0.65 - 0.97)
-    confidence = round(0.65 + raw_confidence * 0.32, 4)
-    confidence = min(confidence, 0.97)
-
-    disease_info = DISEASE_DATABASE[top_class]
-
-    return {
-        "disease": disease_info["display_name"],
-        "severity": disease_info["severity"],
-        "confidence": confidence,
-        "suggestions": disease_info["suggestions"],
-        "description": disease_info["description"],
-        "class_id": top_class,
-        "features": {
-            "green_ratio": round(features['very_green_ratio'], 3),
-            "brown_ratio": round(features['brown_ratio'], 3),
-            "yellow_ratio": round(features['yellow_ratio'], 3),
-            "brightness": round(features['brightness'], 3),
+def predict(image_bytes, crop_stage='growing'):
+    """Main prediction function - uses Google Gemini AI"""
+    
+    print(f"[DEBUG] Sending image to Google Gemini for analysis...")
+    
+    # Try Gemini AI
+    result = analyze_with_gemini(image_bytes)
+    
+    if result:
+        # Try to match with your disease database
+        for class_id, info in DISEASE_DATABASE.items():
+            if result['disease'].lower() in class_id.lower() or class_id.lower() in result['disease'].lower():
+                return {
+                    "disease": info["display_name"],
+                    "severity": result['severity'],
+                    "confidence": result['confidence'],
+                    "suggestions": result['suggestions'] + info["suggestions"],
+                    "description": f"AI Detected: {result['disease']}. Symptoms: {', '.join(result.get('symptoms', []))}. {info['description']}",
+                    "class_id": class_id,
+                    "crop_stage": crop_stage,
+                    "source": "Google Gemini AI"
+                }
+        
+        # If no match, return Gemini's result directly
+        return {
+            "disease": result['disease'],
+            "severity": result['severity'],
+            "confidence": result['confidence'],
+            "suggestions": result['suggestions'],
+            "description": f"AI Analysis: {result['disease']}. Symptoms: {', '.join(result.get('symptoms', []))}",
+            "class_id": result['disease'].replace(" ", "_").replace("/", "_"),
+            "crop_stage": crop_stage,
+            "source": "Google Gemini AI"
         }
+    
+    # Fallback to local analysis if Gemini fails
+    return fallback_prediction(image_bytes, crop_stage)
+
+def fallback_prediction(image_bytes, crop_stage):
+    """Local fallback when AI is unavailable"""
+    img = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+    import numpy as np
+    arr = np.array(img)
+    green = np.mean(arr[:,:,1])
+    red = np.mean(arr[:,:,0])
+    
+    if green > red * 1.2:
+        for class_id in DISEASE_DATABASE:
+            if 'healthy' in class_id.lower():
+                info = DISEASE_DATABASE[class_id]
+                return {
+                    "disease": info["display_name"],
+                    "severity": info["severity"],
+                    "confidence": 0.75,
+                    "suggestions": info["suggestions"],
+                    "description": info["description"],
+                    "class_id": class_id,
+                    "crop_stage": crop_stage,
+                    "source": "fallback"
+                }
+    
+    import random
+    class_id = random.choice(list(DISEASE_DATABASE.keys()))
+    info = DISEASE_DATABASE[class_id]
+    return {
+        "disease": info["display_name"],
+        "severity": info["severity"],
+        "confidence": 0.60,
+        "suggestions": info["suggestions"],
+        "description": info["description"],
+        "class_id": class_id,
+        "crop_stage": crop_stage,
+        "source": "fallback"
     }

@@ -8,3 +8,4 @@ uploads/
 *.log
 .DS_Store
 .vscode/
+ml-model/models/agrovision_model.h5
